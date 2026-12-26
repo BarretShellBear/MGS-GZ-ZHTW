@@ -7,12 +7,14 @@ Usage:
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 
-VERSION = "Beta 0.2"
+VERSION = "Beta 0.3"
 APP = "MGS Ground Zeroes 繁體中文模組"
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 RES = HERE if os.path.isdir(os.path.join(HERE, "payload")) else getattr(sys, "_MEIPASS", HERE)
 PAYLOAD = os.path.join(RES, "payload")
-QAR_NAME = "MGSV_QAR_Tool.exe"; QAR_NEED = (QAR_NAME, "dictionary.txt")
+QAR_NAME = "MGSV_QAR_Tool.exe"
+QAR_NEED = (QAR_NAME, "dictionary.txt", "pathid_list_ps3.bin")   # 缺任何一個都解不出完整檔案
+QAR_DLLS = ("zlib1.dll", "msvcp100.dll", "msvcr100.dll")         # 可放在工具資料夾，或已裝在系統
 QAR = {"dir": None}                     # folder holding the player's own MGSV_QAR_Tool (not bundled: no licence)
 MANIFEST_NAME = "zhtw_gz_manifest.json"; VERSION_FILE = "zhtw_gz_version.txt"
 BAK = ".zhtw_orig"; MOD = ".zhtw_mod"; WORK = ".zhtw_work"
@@ -78,25 +80,45 @@ def find_game():
     return None
 
 
-def resolve_qar(path):
-    """Folder (or the exe itself) of MGSV_QAR_Tool: must contain the exe and dictionary.txt."""
-    if not path: return None
+def qar_missing(path):
+    """Names of the files MGSV_QAR_Tool cannot work without that are absent (or empty) in this folder."""
+    if not path: return list(QAR_NEED + QAR_DLLS)
     if os.path.isfile(path): path = os.path.dirname(path)
-    if all(os.path.isfile(os.path.join(path, n)) for n in QAR_NEED): return os.path.normpath(path)
-    return None
+    def have(p): return os.path.isfile(p) and os.path.getsize(p) > 0
+    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+    system = [os.path.join(sysroot, "SysWOW64")] if os.path.isdir(os.path.join(sysroot, "SysWOW64")) else [os.path.join(sysroot, "System32")]
+    missing = [n for n in QAR_NEED if not have(os.path.join(path, n))]
+    missing += [n for n in QAR_DLLS if not any(have(os.path.join(d, n)) for d in [path] + system)]
+    return missing
+
+
+def resolve_qar(path):
+    """Folder (or the exe itself) of a complete MGSV_QAR_Tool."""
+    if not path or qar_missing(path): return None
+    if os.path.isfile(path): path = os.path.dirname(path)
+    return os.path.normpath(path)
+
+
+def qar_candidates():
+    return (QAR["dir"], os.environ.get("MGSV_QAR_TOOL"), os.path.join(HERE, "MGSV_QAR_Tool"), os.path.join(HERE, "tools"), HERE,
+            os.path.join(os.path.dirname(HERE), "MGSV_QAR_Tool"), os.path.join(os.path.expanduser("~"), "Downloads", "MGSV_QAR_Tool"))
 
 
 def find_qar():
-    for c in (QAR["dir"], os.environ.get("MGSV_QAR_TOOL"), os.path.join(HERE, "MGSV_QAR_Tool"), os.path.join(HERE, "tools"), HERE,
-              os.path.join(os.path.dirname(HERE), "MGSV_QAR_Tool"), os.path.join(os.path.expanduser("~"), "Downloads", "MGSV_QAR_Tool")):
+    for c in qar_candidates():
         r = resolve_qar(c)
         if r: return r
     return None
 
 
+def guess_qar():
+    """A complete folder if any, else the first one that at least has the exe (to show what it lacks)."""
+    return find_qar() or next((os.path.normpath(c) for c in qar_candidates() if c and os.path.isfile(os.path.join(c, QAR_NAME))), "")
+
+
 QAR_HELP = ("安裝需要封存工具 MGSV_QAR_Tool（作者 Sergeanur，免費；因授權未明，本安裝包不內附）。\n"
             "請自行從 Nexus Mods 的 MGSV 模組站下載（搜尋 MGSV_QAR_Tool），解壓縮後，把資料夾放在安裝程式旁（資料夾名 MGSV_QAR_Tool），或在安裝時指定它的位置。\n"
-            "資料夾內需有 MGSV_QAR_Tool.exe 與 dictionary.txt。")
+            "資料夾內需有：" + "、".join(QAR_NEED + QAR_DLLS) + "。請保留下載壓縮檔裡的全部檔案。")
 
 
 def game_running():
@@ -104,6 +126,37 @@ def game_running():
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + EXE], capture_output=True, text=True, errors="ignore", creationflags=0x08000000).stdout
         return EXE.lower() in out.lower()
     except Exception: return False
+
+
+def payload_missing():
+    try: m = load_payload(); names = [f["zip"] for f in m["files"]]
+    except (OSError, ValueError, KeyError): return ["payload\\manifest.json"]
+    return ["payload\\" + n for n in names if not os.path.isfile(os.path.join(PAYLOAD, n))]
+
+
+def preflight(game_path, qar_path, payload):
+    """[(ok, text)] for everything the wizard needs. Returns (items, game, state, can_next, can_install)."""
+    items = []; game = resolve_game(game_path)
+    if game:
+        lost = [f["name"] for f in payload["files"] if not any(os.path.isfile(os.path.join(game, f["name"]) + x) for x in ("", BAK, MOD))]
+        if lost: items.append((False, "遊戲資料夾缺少：" + "、".join(lost) + "（請用 Steam「驗證遊戲檔案完整性」）")); game = None
+        else: items.append((True, "遊戲資料夾"))
+    else: items.append((False, "遊戲資料夾：找不到 %s 或 data_02.g0s" % EXE))
+    state = installed_state(game) if game else "none"
+    miss = qar_missing(qar_path)
+    if not miss: items.append((True, "封存工具 MGSV_QAR_Tool 檔案齊全"))
+    elif not qar_path: items.append((False, "封存工具：尚未指定 MGSV_QAR_Tool 資料夾"))
+    else: items.append((False, "封存工具缺少：" + "、".join(miss)))
+    space = False
+    if game:
+        space, need, free = free_space_ok(game, payload)
+        items.append((space, "磁碟空間足夠" if space else "磁碟空間不足：需要 %.1f GB，剩 %.1f GB" % (need / 2**30, free / 2**30)))
+    idle = not game_running()
+    items.append((idle, "遊戲未在執行" if idle else "遊戲正在執行，請先關閉"))
+    can_install = bool(game) and not miss and space and idle
+    # 已安裝的人只想切換或移除時，不需要封存工具與暫存空間
+    can_next = can_install or (bool(game) and state != "none" and idle)
+    return items, game, state, can_next, can_install
 
 
 # ------------------------------------------------------------ state
@@ -232,7 +285,9 @@ def build_file(game, f, src, log, progress, cancel):
 def install(game, payload, log, progress, cancel=lambda: None):
     if game_running(): raise RuntimeError("偵測到遊戲正在執行，請先關閉遊戲再安裝。")
     QAR["dir"] = find_qar()
-    if not QAR["dir"]: raise RuntimeError("找不到封存工具 MGSV_QAR_Tool。\n" + QAR_HELP)
+    if not QAR["dir"]:
+        g = guess_qar()
+        raise RuntimeError(("封存工具缺少：" + "、".join(qar_missing(g)) + "\n" if g else "找不到封存工具 MGSV_QAR_Tool。\n") + QAR_HELP)
     if read_manifest(game) and active_mode(game) == "jp": switch_mode(game, "zh", log)
     ok, need, free = free_space_ok(game, payload)
     if not ok: raise RuntimeError("磁碟空間不足：需要約 %.1f GB，目前剩 %.1f GB。" % (need / 2**30, free / 2**30))
@@ -290,7 +345,7 @@ def cli(args):
     print("遊戲資料夾：", game)
     if args.qar:
         QAR["dir"] = resolve_qar(args.qar)
-        if not QAR["dir"]: print("--qar 指定的資料夾不含 MGSV_QAR_Tool.exe 與 dictionary.txt"); return 2
+        if not QAR["dir"]: print("--qar 指定的資料夾缺少：" + "、".join(qar_missing(args.qar))); return 2
     payload = load_payload()
     try:
         if args.accept == "status": print("狀態：", installed_state(game)); return 0
@@ -313,7 +368,13 @@ def cli(args):
 def gui(args):
     import threading, tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    payload = load_payload(); root = tk.Tk(); root.title(APP + " 安裝程式 " + VERSION); root.geometry("640x480")
+    root = tk.Tk(); root.title(APP + " 安裝程式 " + VERSION); root.geometry("640x560")
+    lost = payload_missing()
+    if lost:
+        root.withdraw()
+        messagebox.showerror(APP, "安裝檔案不完整，無法繼續。缺少：\n" + "\n".join(lost) + "\n\n請先把下載的 zip「全部解壓縮」，再從解開的資料夾執行本程式。")
+        root.destroy(); return
+    payload = load_payload()
     st = {"game": find_game() or "", "task": None}
     frame = tk.Frame(root); frame.pack(fill="both", expand=True, padx=14, pady=12)
     def clear():
@@ -325,40 +386,61 @@ def gui(args):
         v = tk.IntVar(); nxt = tk.Button(frame, text="下一步", state="disabled", command=page_game)
         tk.Checkbutton(frame, text="我已閱讀並同意以上內容", variable=v, command=lambda: nxt.config(state="normal" if v.get() else "disabled")).pack(anchor="w", pady=6); nxt.pack(anchor="e")
     def page_game():
-        clear(); head("選擇遊戲資料夾")
-        tk.Label(frame, text="Metal Gear Solid Ground Zeroes 的安裝資料夾（內含 " + EXE + "）：", wraplength=600, justify="left").pack(anchor="w")
-        var = tk.StringVar(value=st["game"]); tk.Entry(frame, textvariable=var, width=80).pack(anchor="w", pady=4)
-        def browse():
-            d = filedialog.askdirectory()
-            if d: var.set(d)
-        tk.Button(frame, text="瀏覽…", command=browse).pack(anchor="w")
-        tk.Label(frame, text="封存工具 MGSV_QAR_Tool 的資料夾（需自行下載，本包不內附；放在安裝程式旁可自動偵測）：", wraplength=600, justify="left").pack(anchor="w", pady=(10, 0))
-        qv = tk.StringVar(value=find_qar() or ""); tk.Entry(frame, textvariable=qv, width=80).pack(anchor="w", pady=4)
-        def qbrowse():
-            d = filedialog.askdirectory()
-            if d: qv.set(d)
-        tk.Button(frame, text="瀏覽…", command=qbrowse).pack(anchor="w")
-        tk.Label(frame, text="（只有「安裝／更新」需要；切換與移除不需要）", fg="#666").pack(anchor="w")
+        clear(); head("選擇遊戲資料夾與封存工具")
+        var = tk.StringVar(value=st["game"]); qv = tk.StringVar(value=QAR["dir"] or guess_qar())
+        def row(label, v):
+            tk.Label(frame, text=label, wraplength=600, justify="left").pack(anchor="w", pady=(6, 0))
+            line = tk.Frame(frame); line.pack(anchor="w", fill="x", pady=3)
+            tk.Entry(line, textvariable=v, width=72).pack(side="left")
+            def browse():
+                d = filedialog.askdirectory()
+                if d: v.set(d)
+            tk.Button(line, text="瀏覽…", command=browse).pack(side="left", padx=6)
+        row("Metal Gear Solid Ground Zeroes 的安裝資料夾（內含 " + EXE + "）：", var)
+        row("封存工具 MGSV_QAR_Tool 的資料夾（需自行下載，本包不內附；放在安裝程式旁可自動偵測）：", qv)
+        status = tk.Frame(frame); status.pack(anchor="w", fill="x", pady=8)
+        hint = tk.Label(frame, text="", fg="#b00", wraplength=600, justify="left"); hint.pack(anchor="w")
+        bar = tk.Frame(frame); bar.pack(fill="x", pady=8)
+        def check(*_):
+            items, game, state, can_next, can_install = preflight(var.get().strip(), qv.get().strip(), payload)
+            for w in status.winfo_children(): w.destroy()
+            for ok, text in items:
+                tk.Label(status, text=("✔ " if ok else "✘ ") + text, fg="#176b2c" if ok else "#b00", wraplength=600, justify="left").pack(anchor="w")
+            nxt.config(state="normal" if can_next else "disabled")
+            if can_install: hint.config(text="")
+            elif can_next: hint.config(text="已安裝過模組：可以下一步做切換或移除；要「更新／修復」請先補齊上面打 ✘ 的項目。")
+            else: hint.config(text="請先補齊上面打 ✘ 的項目，才能下一步。" + ("" if not qar_missing(qv.get().strip()) else "\n" + QAR_HELP))
+            return game, can_next
         def go():
-            if qv.get().strip(): QAR["dir"] = resolve_qar(qv.get().strip())
-            g = resolve_game(var.get().strip())
-            if not g: messagebox.showerror(APP, "這個資料夾不是遊戲安裝資料夾（找不到 %s 或 data_02.g0s）。" % EXE); return
-            st["game"] = g; page_menu()
-        tk.Button(frame, text="下一步", command=go).pack(anchor="e", pady=12)
+            game, can_next = check()          # 按下的當下再確認一次
+            if not can_next: return
+            st["game"] = game; QAR["dir"] = resolve_qar(qv.get().strip()); page_menu()
+        nxt = tk.Button(bar, text="下一步", state="disabled", command=go); nxt.pack(side="right")
+        tk.Button(bar, text="重新檢查", command=check).pack(side="right", padx=8)
+        pending = []
+        def later(*_):                      # 打字中先鎖住，停手後再檢查
+            nxt.config(state="disabled")
+            while pending: root.after_cancel(pending.pop())
+            pending.append(root.after(400, lambda: nxt.winfo_exists() and check()))
+        var.trace_add("write", later); qv.trace_add("write", later); check()
     def page_menu():
         clear(); head("請選擇動作"); state = installed_state(st["game"])
         tk.Label(frame, text="遊戲資料夾：" + st["game"] + "\n目前狀態：" + {"none": "未安裝", "installed": "已安裝（繁體中文）", "jp": "已安裝，目前使用日文原版", "partial": "安裝不完整（建議更新／修復）"}[state], justify="left", wraplength=600).pack(anchor="w", pady=6)
-        def b(text, fn): tk.Button(frame, text=text, width=34, command=fn).pack(anchor="w", pady=3)
-        if state == "none": b("安裝繁體中文模組", lambda: run("install"))
+        ready = preflight(st["game"], QAR["dir"] or "", payload)[4]
+        def b(text, fn, on=True): tk.Button(frame, text=text, width=34, command=fn, state="normal" if on else "disabled").pack(anchor="w", pady=3)
+        if state == "none":
+            b("安裝繁體中文模組", lambda: run("install"), ready)
+            if not ready: b("重新選擇資料夾／檢查缺少項目", page_game)
         else:
-            b("更新／修復", lambda: run("install"))
+            b("更新／修復", lambda: run("install"), ready)
+            if not ready: b("重新選擇資料夾／檢查缺少項目", page_game)
             if state == "jp": b("切換為繁體中文", lambda: run("zh"))
             elif state == "installed": b("切換為日文原版（保留中文）", lambda: run("jp"))
             b("移除繁體中文模組（還原原版）", lambda: run("remove"))
         b("離開", root.destroy)
     def run(action):
         if action in ("install", "remove") and game_running(): messagebox.showerror(APP, "偵測到遊戲正在執行，請先關閉遊戲。"); return
-        if action == "install" and not (QAR["dir"] or find_qar()): messagebox.showerror(APP, QAR_HELP); return
+        if action == "install" and not resolve_qar(QAR["dir"]): messagebox.showerror(APP, QAR_HELP); return page_game()
         clear(); head("處理中，請勿關閉視窗"); pb = ttk.Progressbar(frame, length=580, maximum=100); pb.pack(pady=6)
         box = tk.Text(frame, height=16, state="disabled"); box.pack(fill="both", expand=True)
         q = []
