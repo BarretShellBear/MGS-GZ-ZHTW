@@ -5,7 +5,7 @@ Usage:
   zhtw_gz_installer.py                          開啟安裝精靈
   zhtw_gz_installer.py --cli --game PATH --accept install|remove|status|jp|zh
 """
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 VERSION = "Beta 0.3"
 APP = "MGS Ground Zeroes 繁體中文模組"
@@ -129,9 +129,11 @@ def game_running():
 
 
 def payload_missing():
-    try: m = load_payload(); names = [f["zip"] for f in m["files"]]
+    try:
+        names = [(f["dir"], o["path"]) for f in load_payload()["files"] for o in f["overlay"]]
     except (OSError, ValueError, KeyError): return ["payload\\manifest.json"]
-    return ["payload\\" + n for n in names if not os.path.isfile(os.path.join(PAYLOAD, n))]
+    lost = ["payload\\%s\\%s" % (d, p.replace("/", "\\")) for d, p in names if not os.path.isfile(os.path.join(PAYLOAD, d, *p.split("/")))]
+    return lost if len(lost) <= 8 else lost[:8] + ["……共 %d 個檔案" % len(lost)]
 
 
 def preflight(game_path, qar_path, payload):
@@ -266,12 +268,10 @@ def build_file(game, f, src, log, progress, cancel):
         progress(0.15); log("  解開封存檔（約需數分鐘）"); _run_tool(work, f["name"], log, cancel)
         os.remove(os.path.join(work, f["name"])); progress(0.45)
         log("  放入繁體中文檔案（%d 個）" % len(f["overlay"]))
-        with zipfile.ZipFile(os.path.join(PAYLOAD, f["zip"])) as z:
-            for o in f["overlay"]:
-                dst = os.path.join(work, stem, *o["path"].split("/"))
-                if not os.path.isfile(dst) and "/" not in o["path"] and False: pass
-                with z.open(o["path"]) as s, open(dst, "wb") as d: shutil.copyfileobj(s, d)
-                if sha256_file(dst) != o["sha256"]: raise RuntimeError("內部檔案驗證失敗：" + o["path"])
+        for o in f["overlay"]:
+            dst = os.path.join(work, stem, *o["path"].split("/"))
+            shutil.copyfile(os.path.join(PAYLOAD, f["dir"], *o["path"].split("/")), dst)
+            if sha256_file(dst) != o["sha256"]: raise RuntimeError("內部檔案驗證失敗：" + o["path"])
         cancel(); progress(0.55); log("  重新封裝（約需數分鐘）"); _run_tool(work, stem + ".inf", log, cancel)
         out = os.path.join(work, f["name"])
         if not os.path.isfile(out): raise RuntimeError("封裝後找不到 " + f["name"])
