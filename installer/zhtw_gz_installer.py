@@ -7,7 +7,7 @@ Usage:
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 
-VERSION = "Beta 0.1"
+VERSION = "Beta 0.2"
 APP = "MGS Ground Zeroes 繁體中文模組"
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 RES = HERE if os.path.isdir(os.path.join(HERE, "payload")) else getattr(sys, "_MEIPASS", HERE)
